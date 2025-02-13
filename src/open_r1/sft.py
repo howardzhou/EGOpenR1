@@ -42,7 +42,8 @@ import sys
 import datasets
 import torch
 import transformers
-from datasets import load_dataset
+import multiprocessing
+from datasets import load_dataset, concatenate_datasets
 from transformers import AutoTokenizer, set_seed
 from transformers.trainer_utils import get_last_checkpoint
 
@@ -100,7 +101,92 @@ def main(script_args, training_args, model_args):
     ################
     # Load datasets
     ################
-    dataset = load_dataset(script_args.dataset_name, name=script_args.dataset_config)
+    def process(row): 
+        roles = []
+        contents = []
+        if "reasoning" in row or "answer" in row:
+            system_message = "Your role as an assistant involves thoroughly exploring questions through a systematic long thinking process before providing the final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, summarizing, exploration, reassessment, reflection, backtracing, and iteration to develop well-considered thinking process. Please structure your response into two main sections: Thought and Solution. In the Thought section, detail your reasoning process using the specified format: <|begin_of_thought|> {thought with steps separated with '\n\n'} <|end_of_thought|> Each step should include detailed considerations such as analisying questions, summarizing relevant findings, brainstorming new ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous steps. In the Solution section, based on various attempts, explorations, and reflections from the Thought section, systematically present the final solution that you deem correct. The solution should remain a logical, accurate, concise expression style and detail necessary step needed to reach the conclusion, formatted as follows: <|begin_of_solution|> {final formatted, precise, and clear solution} <|end_of_solution|> Now, try to solve the following question through the above guidelines:"
+            roles.append("system")
+            contents.append(system_message)
+        for item in row["messages"]:
+            roles.append(item["role"])
+            contents.append(item["content"])
+        if "reasoning" in row and row["reasoning"]:
+            roles.append("assistant")
+            contents.append("\n<|begin_of_thought|>\n" + row['reasoning'] + "\n<|end_of_thought|>\n")
+        if "answer" in row and row["answer"]:
+            roles.append("assistant")
+            contents.append("\n<|begin_of_solution|>\n" + row['answer'] + "\n<|end_of_solution|>\n")
+        row["roles"] = roles
+        row["contents"] = contents        
+        return row  
+
+    def process_open_thoughts(row): 
+        roles = []
+        contents = []
+        if "system" in row:
+            roles.append("system")
+            contents.append(row["system"])
+        for item in row["conversations"]:
+            roles.append(item["from"])
+            contents.append(item["value"])
+        row["roles"] = roles
+        row["contents"] = contents        
+        return row  
+
+    from itertools import zip_longest
+
+    def process_openr1_math(row): 
+        roles = ["system", "assisstant"]
+        contents = [row['problem']]
+        
+        def nonetolist(x):
+            if not x:
+                return []
+            return x
+            
+        for is_reasoning_complete, generations, correctness_math_verify, correctness_llama in zip_longest(nonetolist(row['is_reasoning_complete']), nonetolist(row['generations']), nonetolist(row['correctness_math_verify']), nonetolist(row['correctness_llama']), fillvalue=None):
+            if correctness_math_verify or correctness_llama:
+                if is_reasoning_complete:
+                    contents.append(generations)
+        if len(contents)==1:
+            row['roles'] = []
+            row['contents'] = []
+        else:
+            row['roles'] = roles
+            row['contents'] = contents
+        return row  
+
+    ds_all = []
+    if 'OpenR1-Math-220k' in script_args.dataset_name:
+        dataset = load_dataset(script_args.dataset_name, split='default')
+        dataset = dataset.map(process_openr1_math)
+        dataset = dataset.filter(lambda x: x["roles"])
+        remove_cols = [c for c in dataset.column_names if c not in ["roles","contents"]]
+        dataset = dataset.remove_columns(remove_cols).train_test_split(test_size=0.01)
+    elif 'OpenThoughts' in script_args.dataset_name:
+        dataset = load_dataset(script_args.dataset_name, split='train')
+        dataset = dataset.map(process_open_thoughts)
+        remove_cols = [c for c in dataset.column_names if c not in ["roles","contents"]]
+        dataset = dataset.remove_columns(remove_cols).train_test_split(test_size=0.01)
+    else:
+        for seg in script_args.dataset_config:
+            _dataset = load_dataset(script_args.dataset_name, seg, split='train')
+            _dataset = _dataset.map(  
+                process,   
+            )
+            remove_cols = [c for c in _dataset.column_names if c not in ["roles","contents"]]
+            ds_all.append(_dataset.remove_columns(remove_cols))
+        dataset = concatenate_datasets(ds_all).shuffle(seed=42).train_test_split(test_size=0.01)
+
+    def generate_message(row):
+        messages = []
+        for role, content in zip(row["roles"], row["contents"]):
+            messages.append({"role": role, "content": content})
+        return {"messages": messages}
+        
+    dataset = dataset.map(generate_message).remove_columns(["roles","contents"])
+    print(dataset)
 
     ################
     # Load tokenizer

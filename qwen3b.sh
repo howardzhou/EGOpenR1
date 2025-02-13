@@ -1,0 +1,11 @@
+accelerate launch --config_file configs/zero3.yaml src/open_r1/grpo.py \
+    --output_dir Qwen2.5-3B-GRPO \
+    --model_name_or_path /home/ubuntu/models/Qwen2.5-3B \
+    --dataset_name AI-MO/NuminaMath-TIR \
+    --max_prompt_length 512 \
+    --per_device_train_batch_size 1 \
+    --gradient_accumulation_steps 16 \
+    --logging_steps 1 \
+    --bf16 \
+    --num_generations 4 \
+    --max_completion_length 512
